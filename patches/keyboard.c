@@ -27,6 +27,13 @@ _Static_assert(offsetof(kb_advert,addr)==12, "Cordio advertising ABI");
 #define KB_ATT_ALLOC ((uint8_t *(*)(uint16_t))0x004c9fcdu)
 #define KB_ATT_REQUEST ((void (*)(uint8_t,uint16_t,uint8_t,void *,uint8_t))0x004ca561u)
 #define KB_ATT_CONFIRM ((void (*)(uint8_t))0x004ca759u)
+/* Bond database: ten records, stride 0xc8 (same table KB_DB_COUNT walks).
+ * +0 address, +6 address type, +0x2e key mask, +0x2f allocated, +0x30 valid,
+ * +0xc3 role (1 = central: ring/keyboard). KB_DB_DELETE is the stock
+ * single-record delete the new-record eviction path uses: clears the flags,
+ * persists, and returns 0 (flags restored) if the NVM write fails. */
+#define KB_DB_TABLE ((volatile uint8_t *)0x20069790u)
+#define KB_DB_DELETE ((uint8_t (*)(void *))0x004837d1u)
 
 static uint32_t kb_now(void) { return FW_MS_TICK; }
 static void kb_kick(kb_state *s) {
@@ -77,6 +84,26 @@ static int kb_pair(uint8_t conn) {
     if (!*(void **)app && !kb_db_space()) return KB_NO_SPACE;
     KB_SEC_START(conn,1,app);
     return KB_OK;
+}
+static unsigned kb_bonds(uint8_t *out) {
+    unsigned count=0;
+    for (unsigned i=0;i<KB_BOND_SLOTS;i++) {
+        volatile uint8_t *r=KB_DB_TABLE+0xc8u*i;
+        if (!r[0x2f]) continue;
+        uint8_t *e=out+KB_BOND_ENTRY*count++;
+        e[0]=(uint8_t)i; e[1]=r[0x30]; e[2]=r[0xc3]; e[3]=r[6];
+        for (unsigned j=0;j<6;j++) e[4+j]=r[j];
+        e[10]=r[0x2e];
+    }
+    return count;
+}
+static int kb_forget(uint8_t slot, const uint8_t *addr) {
+    if (slot>=KB_BOND_SLOTS) return KB_BAD_REQUEST;
+    volatile uint8_t *r=KB_DB_TABLE+0xc8u*slot;
+    /* Central role only: phone (peripheral) bonds are never touched. */
+    if (!r[0x2f] || r[0xc3]!=1) return KB_BAD_REQUEST;
+    for (unsigned j=0;j<6;j++) if (r[j]!=addr[j]) return KB_BAD_REQUEST;
+    return KB_DB_DELETE((void *)r) ? KB_OK : KB_STORAGE;
 }
 static void kb_auth(uint8_t conn, const uint8_t *passkey) { KB_AUTH_RSP(conn,3,passkey); }
 static void kb_compare(uint8_t conn, uint8_t accept) { KB_COMPARE_RSP(conn,accept); }
@@ -155,7 +182,7 @@ void keyboard_apply_control(const uint8_t *data, uint32_t len) {
      * only the CAS winner keeps its timer/state. No published state is freed. */
     kb_state *s=__atomic_load_n((kb_state **)&ctx->keyboard,__ATOMIC_ACQUIRE);
     if (!s) {
-        if (data[3]!=KB_ENABLE && data[3]!=KB_QUERY && data[3]!=KB_DISABLE) return;
+        if (data[3]!=KB_ENABLE && data[3]!=KB_QUERY && data[3]!=KB_DISABLE && data[3]!=KB_LIST) return;
         s=cfw_malloc(sizeof *s);
         if (!s) return;
         for (unsigned i=0;i<sizeof *s;i++) ((uint8_t *)s)[i]=0;

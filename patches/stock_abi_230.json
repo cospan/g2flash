@@ -80,6 +80,7 @@
       "0x200777fc": 1
     },
     "keyboard.c": {
+      "0x004837d1": 1,
       "0x00483c2d": 1,
       "0x004843a9": 1,
       "0x004c9fcd": 1,
@@ -95,6 +96,7 @@
       "0x0051d249": 1,
       "0x00550239": 1,
       "0x00579c13": 1,
+      "0x20069790": 1,
       "0x20073908": 1,
       "0x20073c30": 1,
       "0x20073e64": 1,
@@ -4424,6 +4426,16 @@
       "address": "0x007914f0",
       "bytes": "27a5e8ffe02f07002c550020885724009c51132000000000",
       "label": "RAM layout: startup zero-init covers 2013519c + 245788, the arenas and the gap"
+    },
+    {
+      "address": "0x004837d0",
+      "bytes": "f8b584b0040094f82f0000280ad094f83000002806d094f82e0010f00f0f01d0012500e0002594f82f6094f83070002084f82f00002084f83000dff8e02a2100a079fff7eff9002807d0edb2002d02d001204df023fc01202fe084f82f6084f83070b9f78cff800712d594f82f00039094f830000290dff8a80a019040f24a500090dff8a03a124a12490120baf71efab9f775ffc00703d4b9f771ff40070bd5dff8002c94f82f00009094f8303011005ff09060b9f7b6fb002005b0f0bd",
+      "label": "keyboard: single bond-record delete (clear allocated/valid, persist, restore on NVM failure)"
+    },
+    {
+      "address": "0x004843a0",
+      "bytes": "90970620",
+      "label": "keyboard: bond database table address literal (KB_DB_COUNT)"
     }
   ],
   "patch_sites": [

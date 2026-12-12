@@ -120,6 +120,8 @@ other controls do. At most 80 bytes including the prefix.
 | 10 | READ | handle:u16, offset:u16; offset 0 = Read, nonzero = Read Blob |
 | 11 | WRITE | handle:u16, without-response:u8, length:u8, value (up to 18 bytes) |
 | 12 | WATCH | count:u8, input/indication handles:u16[count], at most 16 |
+| 13 | LIST | empty; read-only, no ENABLE or epoch needed; one BONDS event, then STATUS |
+| 14 | FORGET | slot:u8 (0..9), address:6 bytes (LSB first); delete one central-role bond |
 
 SCAN requires no owned connection and an idle stock scanner/initiator.
 CONNECT requires a free host slot and no scan. ATT controls and WATCH require
@@ -130,7 +132,7 @@ control may yield no result; the client has a bounded timeout.
 
 Firmware error codes: 0 OK, 1 bad request, 2 disabled, 3 busy, 4 stale epoch,
 5 no connection/bond space, 6 not connected, 7 not encrypted, 8 timeout,
-9 allocation failure. ATT response status is the Cordio/ATT status, not one of
+9 allocation failure, 10 bond storage write failed. ATT response status is the Cordio/ATT status, not one of
 these control error codes.
 
 Events are true sid-0x09 EVENT notifications with **field 131**:
@@ -184,7 +186,8 @@ Bluetooth Classic keyboards and proprietary USB dongles are outside HOGP.
 The bridge uses the stock negotiated ATT MTU and has no separate MTU-exchange
 control. Large-report keyboards therefore need MTU interoperability testing.
 Bond-table exhaustion is reported; this implementation deliberately provides no
-bulk erase operation. A keyboard with stale keys may need its bond removed using
+bulk erase operation. LIST and FORGET (below) let the phone remove one stale
+keyboard bond at a time. A keyboard with stale keys may need its bond removed using
 the existing device tools before a fresh pairing.
 
 Offline checks:
@@ -274,3 +277,30 @@ Hardware acceptance still required before calling this a supported firmware:
 6. In the native iOS app, test a locked phone and a long idle background session,
    restoration, and supported system/user termination cases. No such test has
    been performed by the desktop reference client.
+
+## Bond list and forget (LIST 13, FORGET 14)
+
+A keyboard that takes a new random address each time its own pairings are
+cleared (the Twiddler 4 does) leaves a stale bond on the glasses every time.
+Because the bridge refuses rather than evicts, five such bonds lock out every
+new keyboard with error 5.
+
+LIST answers with one BONDS event (kind 6): `value` is the record count and the
+payload holds 11 bytes per allocated record of the stock bond table (ten
+records at `0x20069790`, stride 0xc8): slot, valid (`+0x30`), role (`+0xc3`,
+1 = central), address type (`+6`), address (`+0`, 6 bytes LSB first), key mask
+(`+0x2e`). A STATUS for the same request follows.
+
+FORGET deletes one record through the stock single-record delete at `0x4837d0`
+(the routine the stock new-record eviction path uses; it clears the allocated
+and valid flags and persists, restoring both if the NVM write fails). It
+requires ENABLE and the current epoch, and is refused with:
+
+- 1 bad request: slot not allocated, not central role (phone bonds are never
+  touched), or the address does not match the slot;
+- 3 busy: a keyboard link is owned, or a scan is running;
+- 10 storage: the NVM write failed and the record was kept.
+
+A slot outside 0..9 is a malformed control (no response). Central-role records
+can belong to the R1 ring as well as keyboards; the client should show the list
+and let the user pick. Both stock addresses are guarded in `stock_abi_230.json`.

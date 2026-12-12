@@ -12,10 +12,14 @@
 #define KB_WSF_MAGIC 0x4b42u
 
 enum { KB_QUERY, KB_ENABLE, KB_DISABLE, KB_SCAN, KB_CONNECT, KB_DISCONNECT,
-       KB_PAIR, KB_AUTH, KB_COMPARE, KB_FIND, KB_READ, KB_WRITE, KB_WATCH };
-enum { KB_STATUS=1, KB_ATT, KB_INPUT, KB_DM, KB_ADVERT };
+       KB_PAIR, KB_AUTH, KB_COMPARE, KB_FIND, KB_READ, KB_WRITE, KB_WATCH,
+       KB_LIST, KB_FORGET };
+enum { KB_STATUS=1, KB_ATT, KB_INPUT, KB_DM, KB_ADVERT, KB_BONDS };
 enum { KB_OK, KB_BAD_REQUEST, KB_OFF, KB_BUSY, KB_STALE, KB_NO_SPACE,
-       KB_NOT_CONNECTED, KB_NOT_ENCRYPTED, KB_TIMEOUT, KB_NO_MEMORY };
+       KB_NOT_CONNECTED, KB_NOT_ENCRYPTED, KB_TIMEOUT, KB_NO_MEMORY, KB_STORAGE };
+/* LIST entry: slot, valid, role, address type, address[6] (LSB first), key mask. */
+#define KB_BOND_ENTRY 11u
+#define KB_BOND_SLOTS 10u
 
 typedef struct { uint16_t param; uint8_t event, status; } kb_hdr;
 typedef struct {
@@ -72,6 +76,11 @@ static int kb_request(uint8_t conn, uint8_t op, uint16_t handle, uint16_t arg,
 static void kb_ind_confirm(uint8_t conn);
 static void kb_master_dm(kb_hdr *msg);
 static int kb_master_security(kb_hdr *msg);
+/* Stock bond database. kb_bonds fills KB_BOND_ENTRY bytes per allocated record
+ * and returns the count. kb_forget deletes one central-role record whose slot
+ * and address both match, returning a KB_* code. */
+static unsigned kb_bonds(uint8_t *out);
+static int kb_forget(uint8_t slot, const uint8_t *addr);
 
 /* Queue an entire event or none of it. Long ATT values are fragmented without
  * truncation. A sequence is consumed even on overflow; a heartbeat exposes a
@@ -133,7 +142,7 @@ static void kb_poll(kb_state *s) {
     }
 }
 static int kb_valid_control(const uint8_t *p, uint32_t n) {
-    if (!p || n<8 || n>KB_CONTROL_MAX || p[0]!='K' || p[1]!='B' || p[2]!=1 || p[3]>KB_WATCH)
+    if (!p || n<8 || n>KB_CONTROL_MAX || p[0]!='K' || p[1]!='B' || p[2]!=1 || p[3]>KB_FORGET)
         return 0;
     uint32_t body=n-8;
     switch (p[3]) {
@@ -144,6 +153,7 @@ static int kb_valid_control(const uint8_t *p, uint32_t n) {
     case KB_READ: return body==4 && kb_u16(p+8) && kb_u16(p+10)<=512;
     case KB_WRITE: return body>=4 && body<=22 && kb_u16(p+8) && p[10]<=1 && p[11]==body-4;
     case KB_WATCH: return body>=1 && p[8]<=16 && body==1+2u*p[8];
+    case KB_FORGET: return body==7 && p[8]<KB_BOND_SLOTS;
     default: return body==0;
     }
 }
@@ -152,12 +162,23 @@ static void kb_control(kb_state *s, const uint8_t *p, uint32_t n) {
     uint8_t op=p[3]; uint16_t req=kb_u16(p+4),epoch=kb_u16(p+6),error=KB_OK;
     const uint8_t *b=p+8;
     if (op==KB_QUERY) { kb_status(s,req,KB_OK); return; }
+    if (op==KB_LIST) { /* read-only, like QUERY: no epoch or enable needed */
+        uint8_t b[KB_BOND_ENTRY*KB_BOND_SLOTS];
+        unsigned count=kb_bonds(b);
+        kb_emit(s,KB_BONDS,req,KB_OK,(uint16_t)count,b,(uint16_t)(count*KB_BOND_ENTRY));
+        kb_status(s,req,KB_OK); return;
+    }
     if (op==KB_ENABLE) { s->enabled=1; kb_status(s,req,KB_OK); return; }
     if (epoch!=s->epoch) { kb_status(s,req,KB_STALE); return; }
     if (op==KB_DISABLE) {
         s->enabled=0; kb_disconnect(s);
         /* A bounded scan is allowed to finish; never stop somebody else's scan. */
     } else if (!s->enabled) error=KB_OFF;
+    else if (op==KB_FORGET) {
+        /* Never delete under an owned link or an in-flight scan/connect. */
+        if (s->conn || s->scanning) error=KB_BUSY;
+        else error=(uint16_t)kb_forget(b[0],b+1);
+    }
     else if (op==KB_SCAN) {
         if (s->scanning || s->conn || !kb_scan_available()) error=KB_BUSY;
         else { s->scanning=1; s->scan_deadline=kb_now()+7000; kb_scan_start(); }

@@ -45,6 +45,25 @@ static int kb_request(uint8_t c,uint8_t op,uint16_t h,uint16_t a,const uint8_t *
 static void kb_ind_confirm(uint8_t c) { assert(c==3);confirms++; }
 static void kb_master_dm(kb_hdr *h) { assert(h->param==3);dm_calls++; }
 static int kb_master_security(kb_hdr *h) { assert(h->param==3);sec_calls++;return security_ok; }
+/* Fake stock bond table: allocated, valid, role, type, address, key mask. */
+typedef struct { uint8_t alloc,valid,role,type,addr[6],keys; } fake_bond;
+static fake_bond db[KB_BOND_SLOTS];
+static unsigned forgets,storage_ok=1;
+static unsigned kb_bonds(uint8_t *out) {
+    unsigned n=0;
+    for(unsigned i=0;i<KB_BOND_SLOTS;i++) if(db[i].alloc) {
+        uint8_t *e=out+KB_BOND_ENTRY*n++;
+        e[0]=(uint8_t)i;e[1]=db[i].valid;e[2]=db[i].role;e[3]=db[i].type;memcpy(e+4,db[i].addr,6);e[10]=db[i].keys;
+    }
+    return n;
+}
+static int kb_forget(uint8_t slot,const uint8_t *addr) {
+    assert(in_wsf);
+    if(slot>=KB_BOND_SLOTS || !db[slot].alloc || db[slot].role!=1 || memcmp(db[slot].addr,addr,6)) return KB_BAD_REQUEST;
+    forgets++;
+    if(!storage_ok) return KB_STORAGE;
+    db[slot].alloc=db[slot].valid=0;return KB_OK;
+}
 static kb_state s;
 static uint8_t control[80];
 static uint16_t req;
@@ -147,12 +166,64 @@ static void malformed(void) {
     for(unsigned trial=0;trial<20000;trial++) {
         uint8_t p[81];for(unsigned i=0;i<sizeof p;i++){x=x*1664525u+1013904223u;p[i]=(uint8_t)(x>>24);}
         unsigned n=trial%82;
-        if (trial&1) {p[0]='K';p[1]='B';p[2]=1;p[3]=(uint8_t)(trial%14);}
+        if (trial&1) {p[0]='K';p[1]='B';p[2]=1;p[3]=(uint8_t)(trial%16);}
         if (n<=sizeof p && kb_valid_control(p,n)) { /* lengths cannot cause OOB reads */
             kb_state fresh={0};kb_control(&fresh,p,n);
         }
     }
     assert(!kb_valid_control(0,80));
+}
+static kb_record *find(uint8_t kind) {
+    for(uint32_t i=s.head;i!=s.tail;i--) { kb_record *r=&s.queue[(i-1)%KB_SLOTS];if(r->data[3]==kind)return r; }
+    return 0;
+}
+static void bonds(void) {
+    memset(&s,0,sizeof s);memset(db,0,sizeof db);forgets=0;storage_ok=1;
+    /* Phone (peripheral) bond and two stale keyboard (central) bonds. */
+    db[0]=(fake_bond){1,1,0,0,{0x10,0x11,0x12,0x13,0x14,0x15},0x0f};
+    db[3]=(fake_bond){1,1,1,1,{0x30,0x31,0x32,0x33,0x34,0xf5},0x07};
+    db[7]=(fake_bond){1,0,1,1,{0x70,0x71,0x72,0x73,0x74,0xe5},0x00};
+    /* LIST is read-only and needs neither ENABLE nor a matching epoch. */
+    ctl(KB_LIST,0,0);
+    kb_record *b=find(KB_BONDS);assert(b);
+    assert(kb_u16(b->data+10)==req && kb_u16(b->data+12)==KB_OK && kb_u16(b->data+14)==3);
+    assert(kb_u16(b->data+16)==3*KB_BOND_ENTRY && b->len==KB_HEADER+3*KB_BOND_ENTRY);
+    const uint8_t want[]={0,1,0,0,0x10,0x11,0x12,0x13,0x14,0x15,0x0f, 3,1,1,1,0x30,0x31,0x32,0x33,0x34,0xf5,0x07,
+                          7,0,1,1,0x70,0x71,0x72,0x73,0x74,0xe5,0x00};
+    assert(!memcmp(b->data+KB_HEADER,want,sizeof want));
+    assert(last()->data[3]==KB_STATUS && kb_u16(last()->data+12)==KB_OK);
+    drain();
+    uint8_t f[7]={3,0x30,0x31,0x32,0x33,0x34,0xf5};
+    ctl(KB_FORGET,f,7);assert(kb_u16(last()->data+12)==KB_OFF && !forgets && db[3].alloc);
+    ctl(KB_ENABLE,0,0);
+    /* Stale epoch is refused before anything is deleted. */
+    memset(control,0,sizeof control);control[0]='K';control[1]='B';control[2]=1;control[3]=KB_FORGET;
+    kb_w16(control+6,s.epoch+1);memcpy(control+8,f,7);
+    in_wsf=1;kb_control(&s,control,15);in_wsf=0;assert(kb_u16(last()->data+12)==KB_STALE && db[3].alloc);
+    /* Phone bond, wrong address and empty slot are refused. */
+    uint8_t phone[7]={0,0x10,0x11,0x12,0x13,0x14,0x15};
+    ctl(KB_FORGET,phone,7);assert(kb_u16(last()->data+12)==KB_BAD_REQUEST && db[0].alloc);
+    f[6]=0xf6;ctl(KB_FORGET,f,7);assert(kb_u16(last()->data+12)==KB_BAD_REQUEST && db[3].alloc);
+    f[6]=0xf5;f[0]=5;ctl(KB_FORGET,f,7);assert(kb_u16(last()->data+12)==KB_BAD_REQUEST);
+    f[0]=3;
+    /* Slot out of range is a malformed control: no response at all. */
+    uint32_t head=s.head;f[0]=KB_BOND_SLOTS;ctl(KB_FORGET,f,7);assert(s.head==head);f[0]=3;
+    /* Busy while scanning or while a keyboard link is owned. */
+    ctl(KB_SCAN,0,0);assert(s.scanning);
+    ctl(KB_FORGET,f,7);assert(kb_u16(last()->data+12)==KB_BUSY && db[3].alloc);
+    kb_hdr stop={0,0x25,0};assert(kb_event(&s,&stop));
+    uint8_t peer[7]={1};ctl(KB_CONNECT,peer,7);assert(s.conn==3);
+    ctl(KB_FORGET,f,7);assert(kb_u16(last()->data+12)==KB_BUSY && db[3].alloc);
+    dm(0x27);dm(0x28);assert(!s.conn);
+    /* Storage failure is reported and leaves the record. */
+    storage_ok=0;ctl(KB_FORGET,f,7);assert(kb_u16(last()->data+12)==KB_STORAGE && db[3].alloc);
+    storage_ok=1;ctl(KB_FORGET,f,7);assert(kb_u16(last()->data+12)==KB_OK && !db[3].alloc);
+    /* Allocated-but-invalid central record (interrupted pairing) can go too. */
+    uint8_t g[7]={7,0x70,0x71,0x72,0x73,0x74,0xe5};ctl(KB_FORGET,g,7);assert(kb_u16(last()->data+12)==KB_OK && !db[7].alloc);
+    drain();ctl(KB_LIST,0,0);b=find(KB_BONDS);
+    assert(kb_u16(b->data+14)==1 && b->data[KB_HEADER]==0 && db[0].alloc);
+    /* Empty table: zero-length BONDS event. */
+    db[0].alloc=0;drain();ctl(KB_LIST,0,0);b=find(KB_BONDS);assert(kb_u16(b->data+14)==0 && b->len==KB_HEADER);
 }
 static void fire_timer(void) {
     assert(timer_pending);timer_pending=0;kb_tick(&s);
@@ -180,6 +251,6 @@ static void timers(void) {
     ctl(KB_DISABLE,0,0);fire_timer();process_poll();assert(!timer_pending);
 }
 int main(void) {
-    isolation();commands();reports();prompts();malformed();timers();
-    puts("PASS keyboard: isolation, commands, timeout ownership, encrypted reports, queue overflow/wrap, pairing prompts, malformed controls, timer drain/parking/retry");
+    isolation();commands();reports();prompts();malformed();timers();bonds();
+    puts("PASS keyboard: isolation, commands, timeout ownership, encrypted reports, queue overflow/wrap, pairing prompts, malformed controls, timer drain/parking/retry, bond list/forget");
 }

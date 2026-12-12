@@ -26,6 +26,7 @@ import unicorn
 
 ROOT = Path(__file__).resolve().parents[2]
 EMULATOR_COMMIT = "f30527c0b7e6fa6e9be06e7067e49468197fa258"
+DB_TABLE, DB_STRIDE = 0x20069790, 0xc8
 
 
 class KeyboardMachine:
@@ -38,6 +39,7 @@ class KeyboardMachine:
         self.scans, self.opens, self.auths, self.compares = [], [], [], []
         self.side, self.fail_wsf, self.fail_att, self.fail_timer = 1, False, False, False
         self.db_counts, self.bond = {0: 1, 1: 1}, 0
+        self.deletes, self.delete_ok = [], True
         self.stock_dispatches = 0
         self.timer_active = self.in_timer = False
         hook = self.h.hook_import
@@ -64,6 +66,7 @@ class KeyboardMachine:
         hook(0x4ca561, self.request)
         hook(0x4ca759, lambda h, c: self.confirms.append(c.args[0]))
         hook(0x4cc1f1, self.stock_dispatch)
+        hook(0x4837d1, self.db_delete)
         self.h.uc.mem_write(0x20073eba, b"\x07")
 
     def read(self, ptr, size):
@@ -120,6 +123,21 @@ class KeyboardMachine:
         saved = struct.unpack("<IIII", self.read(c.stack_pointer + 16, 16))
         assert saved[-1] == RETURN_SENTINEL | 1
         return ImportOutcome(resume_address=RETURN_SENTINEL | 1, stack_pointer=STACK_TOP)
+
+    def db_delete(self, h, c):
+        rec = c.args[0]
+        assert (rec - DB_TABLE) % DB_STRIDE == 0 and 0 <= (rec - DB_TABLE) // DB_STRIDE < 10
+        self.deletes.append((rec - DB_TABLE) // DB_STRIDE)
+        if not self.delete_ok:
+            return 0
+        self.h.uc.mem_write(rec + 0x2f, b"\x00\x00")
+        return 1
+
+    def add_bond(self, slot, addr, addr_type=1, role=1, valid=1, keys=7):
+        rec = DB_TABLE + DB_STRIDE * slot
+        self.h.uc.mem_write(rec, bytes(addr) + bytes([addr_type]))
+        self.h.uc.mem_write(rec + 0x2e, bytes([keys, 1, valid]))
+        self.h.uc.mem_write(rec + 0xc3, bytes([role]))
 
     def pump(self):
         while self.messages:
@@ -363,6 +381,51 @@ def allocation_failure(m):
     assert len(m.alloc.live) == 1 and not m.alloc.invalid_frees and not m.messages
 
 
+def bonds_list_and_forget(m):
+    phone, stale, partial = bytes.fromhex("101112131415"), bytes.fromhex("303132333435"), bytes.fromhex("707172737475")
+    m.add_bond(0, phone, addr_type=0, role=0, keys=15)
+    m.add_bond(3, stale)
+    m.add_bond(7, partial, valid=0, keys=0)
+    m.control(13, request=21)                     # LIST needs no ENABLE or epoch
+    m.drain()
+    bonds = [p for p in m.packets if p[3] == 6]
+    assert len(bonds) == 1 and bonds[0][10:16] == b"\x15\x00\x00\x00\x03\x00"
+    assert bonds[0][24:] == (bytes([0, 1, 0, 0]) + phone + b"\x0f" + bytes([3, 1, 1, 1]) + stale + b"\x07"
+                             + bytes([7, 0, 1, 1]) + partial + b"\x00")
+    m.packets.clear()
+    m.control(14, b"\x03" + stale)
+    m.drain()
+    assert not m.deletes and m.packets[-1][12:14] == b"\x02\x00"   # disabled
+    m.control(1)
+    for body, code in [(b"\x00" + phone, 1), (b"\x03" + partial, 1), (b"\x05" + stale, 1)]:
+        m.control(14, body)
+        m.drain()
+        assert not m.deletes and m.packets[-1][12:14] == bytes([code, 0]), (body.hex(), m.packets[-1][12:14])
+    m.control(14, b"\x03" + stale, epoch=7)
+    m.drain()
+    assert not m.deletes and m.packets[-1][12:14] == b"\x04\x00"   # stale epoch
+    m.delete_ok = False
+    m.control(14, b"\x03" + stale)
+    m.drain()
+    assert m.deletes == [3] and m.packets[-1][12:14] == b"\x0a\x00"  # storage failure
+    m.delete_ok = True
+    m.control(14, b"\x03" + stale)
+    m.control(14, b"\x07" + partial)
+    m.drain()
+    assert m.deletes == [3, 3, 7] and m.packets[-1][12:14] == b"\x00\x00"
+    m.packets.clear()
+    m.control(13)
+    m.drain()
+    bonds = [p for p in m.packets if p[3] == 6]
+    assert bonds[-1][14:16] == b"\x01\x00" and bonds[-1][24:28] == bytes([0, 1, 0, 0])
+    # Owned link: FORGET is refused while connected.
+    m.add_bond(4, stale)
+    m.connected()
+    m.control(14, b"\x04" + stale, epoch=1)
+    m.drain()
+    assert m.deletes == [3, 3, 7] and m.packets[-1][12:14] == b"\x03\x00"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", required=True, type=Path)
@@ -399,7 +462,8 @@ def main():
         emulator_sources[relative] = hashlib.sha256(source).hexdigest()
     results = []
     for test in [dormant, pairing_and_routing, io_capability, att_requests,
-                 fragments_overflow_and_oom, timeout_and_disable, scan_and_capacity, allocation_failure]:
+                 fragments_overflow_and_oom, timeout_and_disable, scan_and_capacity, allocation_failure,
+                 bonds_list_and_forget]:
         m = KeyboardMachine(executable, layout, symbols)
         test(m)
         assert not m.alloc.invalid_frees
